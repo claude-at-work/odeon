@@ -1,0 +1,14 @@
+# .keepignore — patterns excluded from `bubble keep capture`
+# Substring match against paths relative to this directory.
+
+# Weights — large, re-pullable from HuggingFace
+.gguf
+
+# Runtime state — ephemeral PIDs and logs
+.runtime/
+
+# Chat transcripts — large, growing, and reproducible by chatting again
+chats/
+
+# Engine binary if it ever lands here (currently lives at ~/repos/llama-b9113/)
+llama-server.bin

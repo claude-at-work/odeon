@@ -1,0 +1,1826 @@
+#!/usr/bin/env python3
+"""
+odeon — CLI for the Odeon model wrapper.
+
+  odeon run    <model> [--json] [--port N] [--foreground]
+  odeon chat   [<model>] [--no-autostart]   # no model → list available
+  odeon config [<model>]                    # no model → list; with model → pre-chat REPL
+  odeon stop   [<model>]                    # no model → list available
+  odeon pull   <huggingface-url> [--into <name>]
+  odeon scaffold [<model>] [--overwrite]   # write manifest.toml from GGUF header
+
+`run` is the convergence-at-HTTP bridge: both human and agent consumers
+get the same OpenAI-compatible endpoint. `chat` is the human face above
+that boundary — input buffering (Enter never submits), role-rendered
+turns, streaming, transcript persistence.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import datetime as _dt
+import io
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+
+try:
+    import readline  # noqa: F401  — enables in-line cursor editing + history for input()
+except ImportError:
+    pass
+
+try:
+    import select
+    import termios
+    import tty
+    _HAS_TTY = True
+except ImportError:
+    _HAS_TTY = False
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ODEON_HOME = Path(os.environ.get("ODEON_HOME", Path.home() / "odeon"))
+RUNTIME_DIR = ODEON_HOME / ".runtime"
+MODELS_DIR = ODEON_HOME / "models"
+CONFIG_PATH = ODEON_HOME / "config.toml"
+
+
+def die(msg: str, code: int = 1) -> None:
+    print(f"odeon: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def load_toml(path: Path) -> dict:
+    with path.open("rb") as f:
+        return tomllib.load(f)
+
+
+# Rough rule-of-thumb headroom for inference state on top of weights:
+#   KV cache (grows with context length) + working memory.
+INFERENCE_OVERHEAD_BYTES = 1_500 * 1024 * 1024
+# Headroom for the OS + unfrozen apps the user has chosen to keep running.
+RAM_RESERVE_BYTES = 500 * 1024 * 1024
+
+
+def read_mem_available() -> int | None:
+    """Return MemAvailable from /proc/meminfo in bytes, or None if unreadable."""
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def decide_mlock(weights_path: Path, mode) -> tuple[bool, str]:
+    """Decide whether to pass --mlock to llama-server.
+    `mode` is the manifest's runtime.lock_in_ram value: True, False, "auto",
+    or absent. Returns (use_mlock, human_readable_note)."""
+    if mode is True:
+        return True, "lock_in_ram = true → --mlock (no fit check)"
+    if not mode:
+        return False, ""
+    if mode != "auto":
+        return False, f"unrecognized lock_in_ram value {mode!r} — skipping"
+
+    model_size = weights_path.stat().st_size
+    avail = read_mem_available()
+    if avail is None:
+        return False, "lock_in_ram = auto: couldn't read /proc/meminfo — skipping"
+    needed = model_size + INFERENCE_OVERHEAD_BYTES + RAM_RESERVE_BYTES
+    if needed <= avail:
+        return True, (
+            f"lock_in_ram = auto → --mlock  "
+            f"({human_bytes(model_size)} model + "
+            f"{human_bytes(INFERENCE_OVERHEAD_BYTES)} inference + "
+            f"{human_bytes(RAM_RESERVE_BYTES)} reserve "
+            f"= {human_bytes(needed)} ≤ {human_bytes(avail)} available)"
+        )
+    deficit = needed - avail
+    return False, (
+        f"lock_in_ram = auto: too tight — would need {human_bytes(needed)}, "
+        f"have {human_bytes(avail)} (short {human_bytes(deficit)}) — running without --mlock"
+    )
+
+
+def manifest_to_flags(manifest: dict, weights_path: Path, port: int,
+                      host: str) -> tuple[list[str], list[str]]:
+    """Translate a manifest dict to llama-server CLI flags.
+    Returns (flags, notes) — notes are human-readable lines describing
+    decisions made along the way (e.g. mlock auto-fit math)."""
+    flags: list[str] = ["-m", str(weights_path)]
+    notes: list[str] = []
+
+    rt = manifest.get("runtime", {})
+    if "context_size" in rt:
+        flags += ["-c", str(rt["context_size"])]
+    if "n_gpu_layers" in rt:
+        flags += ["-ngl", str(rt["n_gpu_layers"])]
+    if "threads" in rt:
+        flags += ["-t", str(rt["threads"])]
+    if rt.get("flash_attention"):
+        flags += ["-fa", "on"]
+    if rt.get("mmap", True) is False:
+        flags += ["--no-mmap"]
+    if "kv_cache_type_k" in rt:
+        flags += ["-ctk", rt["kv_cache_type_k"]]
+    if "kv_cache_type_v" in rt:
+        flags += ["-ctv", rt["kv_cache_type_v"]]
+
+    lock_mode = rt.get("lock_in_ram", False)
+    if lock_mode:
+        use_mlock, note = decide_mlock(weights_path, lock_mode)
+        if use_mlock:
+            flags.append("--mlock")
+        if note:
+            notes.append(note)
+
+    tpl = manifest.get("template", {})
+    if "preset" in tpl or "jinja" in tpl:
+        flags += ["--jinja"]
+
+    samp = manifest.get("sampling", {})
+    if "temperature" in samp:
+        flags += ["--temp", str(samp["temperature"])]
+    if "top_p" in samp:
+        flags += ["--top-p", str(samp["top_p"])]
+    if "top_k" in samp:
+        flags += ["--top-k", str(samp["top_k"])]
+    if "repeat_penalty" in samp:
+        flags += ["--repeat-penalty", str(samp["repeat_penalty"])]
+    if "min_p" in samp:
+        flags += ["--min-p", str(samp["min_p"])]
+    if "presence_penalty" in samp:
+        flags += ["--presence-penalty", str(samp["presence_penalty"])]
+    if "frequency_penalty" in samp:
+        flags += ["--frequency-penalty", str(samp["frequency_penalty"])]
+
+    spec = manifest.get("speculative", {})
+    if spec.get("draft"):
+        draft_dir = MODELS_DIR / spec["draft"]
+        draft_manifest_path = draft_dir / "manifest.toml"
+        if not draft_manifest_path.exists():
+            die(f"speculative.draft = '{spec['draft']}' — no manifest at {draft_manifest_path}")
+        draft_manifest = load_toml(draft_manifest_path)
+        draft_weights_rel = draft_manifest.get("model", {}).get("weights", "weights.gguf")
+        draft_weights = (draft_dir / draft_weights_rel).resolve()
+        if not draft_weights.exists():
+            die(f"speculative.draft '{spec['draft']}' — weights not found: {draft_weights}")
+        flags += ["-md", str(draft_weights)]
+        if "n_max" in spec:
+            flags += ["--spec-draft-n-max", str(spec["n_max"])]
+        if "n_min" in spec:
+            flags += ["--spec-draft-n-min", str(spec["n_min"])]
+        if "p_min" in spec:
+            flags += ["--spec-draft-p-min", str(spec["p_min"])]
+        if "n_gpu_layers" in spec:
+            flags += ["-ngld", str(spec["n_gpu_layers"])]
+        if "threads" in spec:
+            flags += ["-td", str(spec["threads"])]
+        if "kv_cache_type_k" in spec:
+            flags += ["-ctkd", spec["kv_cache_type_k"]]
+        if "kv_cache_type_v" in spec:
+            flags += ["-ctvd", spec["kv_cache_type_v"]]
+
+    flags += ["--host", host, "--port", str(port)]
+    return flags, notes
+
+
+def wait_for_health(endpoint: str, timeout_s: int = 120) -> bool:
+    health = f"{endpoint}/health"
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(health, timeout=1) as r:
+                if r.status == 200:
+                    return True
+        except Exception:
+            pass
+        time.sleep(1)
+    return False
+
+
+def cmd_run(args: argparse.Namespace) -> None:
+    config = load_toml(CONFIG_PATH) if CONFIG_PATH.exists() else {}
+    engine_cfg = config.get("engine", {})
+    engine_binary = Path(os.path.expanduser(
+        engine_cfg.get("binary", str(ODEON_HOME / "bin" / "llama-server"))
+    ))
+    host = engine_cfg.get("host", "127.0.0.1")
+    default_port = int(engine_cfg.get("default_port", 8080))
+
+    model_dir = MODELS_DIR / args.model
+    manifest_path = model_dir / "manifest.toml"
+    if not manifest_path.exists():
+        die(f"no manifest at {manifest_path}")
+
+    manifest = load_toml(manifest_path)
+    weights_rel = manifest.get("model", {}).get("weights", "weights.gguf")
+    weights_path = (model_dir / weights_rel).resolve()
+    if not weights_path.exists():
+        die(f"weights not found: {weights_path}")
+
+    port = args.port or default_port
+    flags, notes = manifest_to_flags(manifest, weights_path, port, host)
+
+    # Surface decisions (mlock auto-fit math, etc.) before launch so the user
+    # sees them whether or not /health succeeds.
+    for note in notes:
+        print(f"  {ANSI_DIM}· {note}{ANSI_RESET}", file=sys.stderr)
+
+    RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+    log_path = RUNTIME_DIR / f"{args.model}.log"
+    state_path = RUNTIME_DIR / f"{args.model}.json"
+
+    if state_path.exists():
+        existing = json.loads(state_path.read_text())
+        pid = existing.get("pid")
+        existing_priv = existing.get("privileged", False)
+        existing_alive = pid_alive_root if existing_priv else pid_alive
+        if pid and existing_alive(pid):
+            die(f"{args.model} already running (pid {pid}, endpoint {existing.get('endpoint')})\n"
+                f"      stop it first or pass --port to launch a second instance",
+                code=3)
+
+    cmd = [str(engine_binary), *flags]
+
+    # Android caps user RLIMIT_MEMLOCK at 64KB, so --mlock on a multi-GB model
+    # silently no-ops with a kernel warning. When mlock is asked for, wrap the
+    # spawn in `su -c "ulimit -l unlimited; exec ..."` — magisk forks the engine
+    # off magiskd as root, so the Popen pid is the su *client*, not the engine.
+    # We discover the real pid via `su pgrep` after /health and `odeon stop`
+    # uses `su kill` for privileged sessions.
+    privileged = "--mlock" in flags
+    if privileged:
+        spawn_cmd = ["su", "-c", "ulimit -l unlimited; exec " + shlex.join(cmd)]
+    else:
+        spawn_cmd = cmd
+
+    if args.foreground:
+        os.execv(spawn_cmd[0], spawn_cmd)
+        return
+
+    log_f = open(log_path, "ab")
+    proc = subprocess.Popen(
+        spawn_cmd,
+        stdout=log_f,
+        stderr=subprocess.STDOUT,
+        stdin=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+    endpoint = f"http://{host}:{port}"
+    state = {
+        "model": args.model,
+        "pid": proc.pid,
+        "endpoint": endpoint,
+        "log": str(log_path),
+        "started_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "cmd": cmd,
+        "privileged": privileged,
+    }
+    state_path.write_text(json.dumps(state, indent=2))
+
+    if not wait_for_health(endpoint, timeout_s=120):
+        print("odeon: server did not become healthy within 120s", file=sys.stderr)
+        print(f"       log: {log_path}", file=sys.stderr)
+        print(f"       pid: {proc.pid} (still running — kill manually if needed)", file=sys.stderr)
+        sys.exit(4)
+
+    if privileged:
+        # The wrapper script's basename is what shows up as comm under su.
+        real_pid = find_root_engine_pid(engine_binary.name, port)
+        if real_pid and real_pid != proc.pid:
+            state["client_pid"] = proc.pid
+            state["pid"] = real_pid
+            state_path.write_text(json.dumps(state, indent=2))
+
+    if args.json:
+        print(json.dumps(state, indent=2))
+    else:
+        print(f"  ◎ {args.model}  up  pid {state['pid']}  →  {endpoint}")
+        print(f"       log: {log_path}")
+        print(f"       stop: odeon stop {args.model}")
+
+
+def pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except (OSError, ProcessLookupError):
+        return False
+
+
+def pid_alive_root(pid: int) -> bool:
+    r = subprocess.run(["su", "-c", f"kill -0 {pid} 2>/dev/null"], capture_output=True)
+    return r.returncode == 0
+
+
+def kill_root(pid: int, sig: int) -> None:
+    subprocess.run(["su", "-c", f"kill -{sig} {pid}"], capture_output=True)
+
+
+def find_root_engine_pid(engine_basename: str, port: int) -> int | None:
+    """Find the real engine pid in the root-owned process tree.
+    Matches comm exactly (basename), then disambiguates by --port to
+    skip the su client wrapper (whose comm is 'su', not the engine)."""
+    r = subprocess.run(
+        ["su", "-c", f"pgrep -x {shlex.quote(engine_basename)}"],
+        capture_output=True, text=True,
+    )
+    pids = [int(x) for x in r.stdout.split() if x.strip().isdigit()]
+    if not pids:
+        return None
+    if len(pids) == 1:
+        return pids[0]
+    # Multiple engines — pick the one bound to our port via cmdline check.
+    needle = f"--port {port}".encode()
+    for pid in pids:
+        r = subprocess.run(
+            ["su", "-c", f"cat /proc/{pid}/cmdline"],
+            capture_output=True,
+        )
+        if needle in r.stdout:
+            return pid
+    return pids[0]
+
+
+# --- chat (human face) -----------------------------------------------------
+
+# Palette mirrors ~/.zshrc FG_MAIN (deep purple, #a855f7) and FG_CYAN (#7fe4ff).
+# Truecolor escapes — requires COLORTERM=truecolor, which the user has set.
+ANSI_PURPLE = "\033[38;2;168;85;247m"
+ANSI_CYAN = "\033[38;2;127;228;255m"
+ANSI_DIM = "\033[2m"
+ANSI_RESET = "\033[0m"
+
+
+def role_header(role: str, color: str, width: int = 60) -> str:
+    label = f" {role} "
+    bar = "─" * max(2, width - len(label) - 2)
+    return f"{color}──{label}{bar}{ANSI_RESET}"
+
+
+def role_footer(color: str, width: int = 60) -> str:
+    return f"{color}{'─' * width}{ANSI_RESET}"
+
+
+def read_user_turn() -> str | None:
+    """Read a multi-line user turn. Submit with a blank line (double-Enter)
+    after typing. ':quit' alone exits. ':edit' opens $EDITOR on the buffer
+    so prior lines in the turn can be edited; saving auto-submits. Ctrl-D on
+    an empty buffer exits; Ctrl-D after typing submits."""
+    lines: list[str] = []
+    while True:
+        try:
+            line = input()
+        except EOFError:
+            if not lines:
+                return None
+            break
+        verb = line.strip().lower()
+        if verb == ":quit":
+            return None
+        if verb == ":edit":
+            edited = _edit_in_external_editor("\n".join(lines))
+            if edited is None:
+                continue  # editor exited without saving / empty result
+            return edited
+        if line == "":
+            if lines:
+                break
+            # blank line before any content — keep waiting
+            continue
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def _edit_in_external_editor(initial: str) -> str | None:
+    """Drop the current turn buffer into $EDITOR (fallback: nano, then vi),
+    return the saved content. Returns None if the result is empty."""
+    editor = os.environ.get("EDITOR") or shutil.which("nano") or shutil.which("vi")
+    if not editor:
+        print(f"{ANSI_DIM}  (no editor found; set $EDITOR){ANSI_RESET}")
+        return None
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False,
+                                     encoding="utf-8") as tmp:
+        tmp.write(initial)
+        tmp_path = tmp.name
+    try:
+        subprocess.call(shlex.split(editor) + [tmp_path])
+        with open(tmp_path, encoding="utf-8") as f:
+            result = f.read()
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+    result = result.rstrip("\n")
+    return result if result.strip() else None
+
+
+_WAVE_GLYPHS = "∼∽∿∽"
+
+
+def _make_wave(phase: int, width: int = 14) -> str:
+    return "".join(_WAVE_GLYPHS[(phase + i) % len(_WAVE_GLYPHS)] for i in range(width))
+
+
+def _paint_thinking_header(phase: int, tokens: int) -> None:
+    wave = _make_wave(phase)
+    line = (f"  {ANSI_PURPLE}◢{ANSI_RESET} {ANSI_DIM}thinking{ANSI_RESET}  "
+            f"{ANSI_CYAN}{wave}{ANSI_RESET}  {ANSI_DIM}{tokens} tk{ANSI_RESET}")
+    sys.stdout.write("\r" + line + "\033[K")
+    sys.stdout.flush()
+
+
+class _StdinCbreak:
+    """Context manager: put stdin in cbreak mode for single-byte polling.
+    Silently no-ops on non-TTY or non-POSIX. `poll()` returns the byte if a
+    key is available, else None — never blocks."""
+
+    def __init__(self) -> None:
+        self.fd: int | None = None
+        self._old = None
+
+    def __enter__(self) -> "_StdinCbreak":
+        if not _HAS_TTY:
+            return self
+        try:
+            if not sys.stdin.isatty():
+                return self
+            fd = sys.stdin.fileno()
+            self._old = termios.tcgetattr(fd)
+            tty.setcbreak(fd)
+            self.fd = fd
+        except (termios.error, OSError, ValueError):
+            self.fd = None
+        return self
+
+    def __exit__(self, *exc) -> None:
+        if self.fd is not None and self._old is not None:
+            try:
+                termios.tcsetattr(self.fd, termios.TCSADRAIN, self._old)
+            except (termios.error, OSError):
+                pass
+
+    def poll(self) -> str | None:
+        if self.fd is None:
+            return None
+        try:
+            r, _, _ = select.select([sys.stdin], [], [], 0)
+            if r:
+                return os.read(self.fd, 1).decode("utf-8", errors="ignore")
+        except (OSError, ValueError):
+            return None
+        return None
+
+
+def stream_assistant_turn(endpoint: str, messages: list[dict],
+                          sampling: dict | None = None,
+                          thinking_tags: list[str] | None = None) -> dict:
+    """POST a streaming chat completion; print tokens as they arrive.
+
+    If `thinking_tags` is set (e.g. ['<think>', '</think>']), the renderer
+    streams the thinking text inline in dim styling so you can see progress.
+    Press any key (space, f, etc.) during the thinking block to fold it —
+    output collapses to an in-place pulsing-wave header with a token counter.
+    On close it emits a one-line summary and normal streaming resumes.
+
+    Returns {"visible": str, "thinking": str | None, "duration_s": float | None}.
+    """
+    open_tag = thinking_tags[0] if thinking_tags and len(thinking_tags) >= 1 else None
+    close_tag = thinking_tags[1] if thinking_tags and len(thinking_tags) >= 2 else None
+    body: dict = {"messages": messages, "stream": True}
+    if sampling:
+        body.update(sampling)
+    req = urllib.request.Request(
+        f"{endpoint}/v1/chat/completions",
+        data=json.dumps(body).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+        },
+        method="POST",
+    )
+
+    visible_parts: list[str] = []
+    thinking_parts: list[str] = []
+    state = "normal"               # "normal" | "thinking"
+    folded = False                 # while thinking: True = wave-only, False = stream dim
+    thinking_driver: str | None = None   # "tags" | "reasoning"
+    buf = ""                       # lookback buffer for tag detection across chunks
+    think_start: float | None = None
+    think_tokens = 0
+    wave_phase = 0
+    duration_s: float | None = None
+
+    def emit_normal(s: str) -> None:
+        if not s:
+            return
+        sys.stdout.write(s)
+        sys.stdout.flush()
+        visible_parts.append(s)
+
+    def emit_thinking(s: str) -> None:
+        """Append to the thinking buffer; print dim inline unless folded."""
+        if not s:
+            return
+        thinking_parts.append(s)
+        if not folded:
+            sys.stdout.write(f"{ANSI_DIM}{s}{ANSI_RESET}")
+            sys.stdout.flush()
+
+    def fold_now() -> None:
+        """Switch from inline-streaming thinking to wave-only."""
+        nonlocal folded
+        if folded:
+            return
+        folded = True
+        # Close out the dim run and drop to a fresh line for the wave.
+        sys.stdout.write(f"{ANSI_RESET}\n")
+        _paint_thinking_header(wave_phase, think_tokens)
+
+    def open_thinking(driver: str) -> None:
+        """Transition from normal → thinking. Paints the header."""
+        nonlocal state, think_start, think_tokens, wave_phase, folded, thinking_driver
+        if visible_parts and not "".join(visible_parts).endswith("\n"):
+            sys.stdout.write("\n")
+        state = "thinking"
+        think_start = time.time()
+        think_tokens = 0
+        wave_phase = 0
+        folded = False
+        thinking_driver = driver
+        sys.stdout.write(f"  {ANSI_PURPLE}◢{ANSI_RESET} "
+                         f"{ANSI_DIM}thinking{ANSI_RESET}  "
+                         f"{ANSI_DIM}(press any key to fold){ANSI_RESET}\n")
+        sys.stdout.flush()
+
+    def close_thinking() -> None:
+        """Transition from thinking → normal. Paints the summary."""
+        nonlocal state, folded, thinking_driver, duration_s
+        duration_s = time.time() - (think_start or time.time())
+        summary = (f"  {ANSI_DIM}▸ thought for {duration_s:.1f}s "
+                   f"· {think_tokens} tk  "
+                   f"({ANSI_RESET}{ANSI_DIM}type :t to re-expand){ANSI_RESET}")
+        if folded:
+            sys.stdout.write("\r" + summary + "\033[K\n")
+        else:
+            sys.stdout.write(f"{ANSI_RESET}\n" + summary + "\n")
+        sys.stdout.flush()
+        state = "normal"
+        folded = False
+        thinking_driver = None
+
+    def hold_size(tag: str | None) -> int:
+        return max(0, len(tag) - 1) if tag else 0
+
+    cbreak = _StdinCbreak()
+    try:
+        with cbreak, urllib.request.urlopen(req) as r:
+            for raw in r:
+                line = raw.decode("utf-8").rstrip("\r\n")
+                if not line.startswith("data:"):
+                    continue
+                payload = line[5:].lstrip()
+                if payload == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(payload)
+                except json.JSONDecodeError:
+                    continue
+                delta = chunk.get("choices", [{}])[0].get("delta", {})
+                content = delta.get("content") or ""
+                reasoning = delta.get("reasoning_content") or ""
+                if not content and not reasoning:
+                    continue
+
+                # Reasoning-driven thinking: llama-server with --jinja extracts
+                # <think>...</think> server-side and ships it in this field.
+                if reasoning:
+                    if state == "normal":
+                        open_thinking("reasoning")
+                    emit_thinking(reasoning)
+                    think_tokens += 1
+                    wave_phase += 1
+                    if not folded and cbreak.poll() is not None:
+                        fold_now()
+                    if folded:
+                        _paint_thinking_header(wave_phase, think_tokens)
+
+                if not content:
+                    continue
+
+                # Implicit close: reasoning stream ended, content begins.
+                if state == "thinking" and thinking_driver == "reasoning":
+                    close_thinking()
+
+                buf += content
+                if state == "thinking":
+                    think_tokens += 1   # one SSE chunk ≈ one token (llama.cpp)
+                    wave_phase += 1
+                    if not folded and cbreak.poll() is not None:
+                        fold_now()
+
+                # Drain complete tag transitions from buf (tag-driven path,
+                # for models whose server doesn't pre-split reasoning).
+                while True:
+                    if state == "normal" and open_tag and open_tag in buf:
+                        idx = buf.find(open_tag)
+                        emit_normal(buf[:idx])
+                        buf = buf[idx + len(open_tag):]
+                        open_thinking("tags")
+                        continue
+                    if state == "thinking" and thinking_driver == "tags" \
+                            and close_tag and close_tag in buf:
+                        idx = buf.find(close_tag)
+                        emit_thinking(buf[:idx])
+                        buf = buf[idx + len(close_tag):]
+                        close_thinking()
+                        continue
+                    break
+
+                # Emit/buffer what's safe; keep a tail in `buf` to detect a tag
+                # that straddles two chunks.
+                if state == "normal":
+                    hold = hold_size(open_tag)
+                    if len(buf) > hold:
+                        out = buf[:-hold] if hold else buf
+                        emit_normal(out)
+                        buf = buf[-hold:] if hold else ""
+                else:  # thinking
+                    hold = hold_size(close_tag)
+                    if len(buf) > hold:
+                        out = buf[:-hold] if hold else buf
+                        emit_thinking(out)
+                        buf = buf[-hold:] if hold else ""
+                        if folded:
+                            _paint_thinking_header(wave_phase, think_tokens)
+    except KeyboardInterrupt:
+        sys.stdout.write(f"\n{ANSI_DIM}[interrupted]{ANSI_RESET}\n")
+    except urllib.error.URLError as e:
+        sys.stdout.write(f"\n{ANSI_DIM}[connection error: {e}]{ANSI_RESET}\n")
+
+    # Flush any trailing buffered text in whatever state we ended in.
+    if buf:
+        if state == "normal":
+            emit_normal(buf)
+        else:
+            emit_thinking(buf)
+
+    # If the stream ended mid-thinking (reasoning-driven, no content followed),
+    # close the block so the summary line lands.
+    if state == "thinking":
+        close_thinking()
+
+    thinking_text = "".join(thinking_parts).strip() if thinking_parts else None
+    return {
+        "visible": "".join(visible_parts),
+        "thinking": thinking_text or None,
+        "duration_s": duration_s,
+    }
+
+
+def find_or_start_server(model_name: str, autostart: bool) -> str:
+    """Return the endpoint URL for a running server for this model.
+    Reuses an existing one if its PID is alive and /health responds.
+    Otherwise auto-starts via the same path as `odeon run` (unless
+    autostart is False)."""
+    state_path = RUNTIME_DIR / f"{model_name}.json"
+    if state_path.exists():
+        state = json.loads(state_path.read_text())
+        pid = state.get("pid")
+        endpoint = state.get("endpoint")
+        alive = pid_alive_root if state.get("privileged") else pid_alive
+        if pid and alive(pid) and endpoint and wait_for_health(endpoint, timeout_s=2):
+            return endpoint
+
+    if not autostart:
+        die(f"no running server for '{model_name}' (and --no-autostart was set)\n"
+            f"      try:  odeon run {model_name}", code=3)
+
+    run_args = argparse.Namespace(
+        model=model_name, port=None, foreground=False, json=True
+    )
+    print(f"{ANSI_DIM}  ◎ no server for {model_name} — starting one...{ANSI_RESET}",
+          file=sys.stderr)
+    captured_stdout = sys.stdout
+    buf = io.StringIO()
+    sys.stdout = buf
+    try:
+        cmd_run(run_args)
+    finally:
+        sys.stdout = captured_stdout
+    state = json.loads(buf.getvalue())
+    print(f"{ANSI_DIM}       up at {state['endpoint']} (pid {state['pid']}){ANSI_RESET}",
+          file=sys.stderr)
+    return state["endpoint"]
+
+
+def open_transcript(model_name: str) -> tuple[Path, "csv.DictWriter", io.TextIOWrapper]:
+    """Open a CSV transcript at chats/<model>/<YYYY-MM-DD_HH-MM-SS>.csv.
+    Schema: seq, timestamp, role, content. Role values follow OpenAI
+    convention (system | user | assistant); the chat UI renders 'user'
+    as 'you'. A renderer can project the CSV to markdown or any other view.
+    Default filename is a timestamp; `chat rename` swaps it for a slug."""
+    now = _dt.datetime.now()
+    stamp = now.strftime("%Y-%m-%d_%H-%M-%S")
+    transcripts_dir = ODEON_HOME / "chats" / model_name
+    transcripts_dir.mkdir(parents=True, exist_ok=True)
+    path = transcripts_dir / f"{stamp}.csv"
+    f = path.open("w", encoding="utf-8", newline="")
+    writer = csv.DictWriter(f, fieldnames=["seq", "timestamp", "role", "content"])
+    writer.writeheader()
+    f.flush()
+    return path, writer, f
+
+
+def append_turn(writer: "csv.DictWriter", f: io.TextIOWrapper,
+                seq: int, role: str, content: str) -> None:
+    writer.writerow({
+        "seq": seq,
+        "timestamp": _dt.datetime.now().isoformat(timespec="seconds"),
+        "role": role,
+        "content": content,
+    })
+    f.flush()
+
+
+def find_latest_transcript(model_name: str) -> Path | None:
+    """Most recently modified CSV transcript for this model, or None."""
+    model_chats = ODEON_HOME / "chats" / model_name
+    if not model_chats.exists():
+        return None
+    candidates = list(model_chats.glob("*.csv"))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda p: p.stat().st_mtime)
+    return candidates[-1]
+
+
+_TIMESTAMP_NAME = re.compile(r"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}$")
+
+
+def _is_default_chat_name(stem: str) -> bool:
+    """True if the chat filename is the auto-generated timestamp (not renamed)."""
+    return bool(_TIMESTAMP_NAME.match(stem))
+
+
+def _sanitize_chat_name(title: str) -> str:
+    """Convert a user-facing title to a safe filename stem."""
+    slug = re.sub(r"[^\w\s-]", "", title.strip()).strip()
+    slug = re.sub(r"[\s_]+", "-", slug).lower()
+    return slug or "untitled"
+
+
+def list_saved_chats() -> list[dict]:
+    """Walk chats/<model>/*.csv. Return a flat list sorted by mtime desc,
+    each entry: {idx, model, name, path, turns, mtime}. idx is 1-based."""
+    chats_root = ODEON_HOME / "chats"
+    if not chats_root.exists():
+        return []
+    rows: list[dict] = []
+    for model_dir in chats_root.iterdir():
+        if not model_dir.is_dir():
+            continue
+        for csv_path in model_dir.glob("*.csv"):
+            try:
+                with csv_path.open("r", encoding="utf-8", newline="") as f:
+                    turns = sum(1 for _ in csv.DictReader(f))
+            except OSError:
+                turns = 0
+            rows.append({
+                "model": model_dir.name,
+                "name": csv_path.stem,
+                "path": csv_path,
+                "turns": turns,
+                "mtime": csv_path.stat().st_mtime,
+            })
+    rows.sort(key=lambda r: r["mtime"], reverse=True)
+    for i, row in enumerate(rows, start=1):
+        row["idx"] = i
+    return rows
+
+
+def replay_transcript(path: Path) -> list[dict]:
+    """Read a CSV transcript back into an OpenAI-style messages list."""
+    msgs: list[dict] = []
+    with path.open("r", encoding="utf-8", newline="") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            role = row.get("role")
+            content = row.get("content")
+            if role and content is not None:
+                msgs.append({"role": role, "content": content})
+    return msgs
+
+
+def list_models() -> None:
+    """Print available models — name, display label, quant, and running marker."""
+    if not MODELS_DIR.exists():
+        print(f"  no models directory at {MODELS_DIR}")
+        return
+    entries = sorted(p for p in MODELS_DIR.iterdir() if p.is_dir())
+    if not entries:
+        print(f"  no models in {MODELS_DIR}")
+        print(f"  drop a folder with manifest.toml + weights.gguf to add one")
+        return
+
+    print(f"{ANSI_DIM}  available models:{ANSI_RESET}")
+    print()
+    for model_dir in entries:
+        name = model_dir.name
+        manifest_path = model_dir / "manifest.toml"
+        if not manifest_path.exists():
+            print(f"    {ANSI_PURPLE}{name}{ANSI_RESET}  {ANSI_DIM}(no manifest.toml){ANSI_RESET}")
+            continue
+        try:
+            manifest = load_toml(manifest_path)
+        except Exception as e:
+            print(f"    {ANSI_PURPLE}{name}{ANSI_RESET}  {ANSI_DIM}(manifest error: {e}){ANSI_RESET}")
+            continue
+        m = manifest.get("model", {})
+        bits = [b for b in (m.get("name"), m.get("quantization")) if b]
+        subtitle = "  ·  ".join(bits) if bits else ""
+
+        running = ""
+        state_path = RUNTIME_DIR / f"{name}.json"
+        if state_path.exists():
+            try:
+                state = json.loads(state_path.read_text())
+                pid = state.get("pid")
+                alive = pid_alive_root if state.get("privileged") else pid_alive
+                if pid and alive(pid):
+                    running = f"  {ANSI_CYAN}● up{ANSI_RESET} {ANSI_DIM}{state.get('endpoint','')}{ANSI_RESET}"
+            except Exception:
+                pass
+
+        line = f"    {ANSI_PURPLE}{name}{ANSI_RESET}"
+        if subtitle:
+            line += f"  {ANSI_DIM}{subtitle}{ANSI_RESET}"
+        line += running
+        print(line)
+    print()
+    print(f"{ANSI_DIM}  to chat:  odeon chat <name>{ANSI_RESET}")
+
+
+def _format_mtime(ts: float) -> str:
+    d = _dt.datetime.fromtimestamp(ts)
+    today = _dt.date.today()
+    if d.date() == today:
+        return d.strftime("today %H:%M")
+    if (today - d.date()).days == 1:
+        return d.strftime("yest. %H:%M")
+    return d.strftime("%Y-%m-%d %H:%M")
+
+
+def render_chat_list() -> None:
+    """Print saved chats grouped by model, numbered globally by recency."""
+    rows = list_saved_chats()
+    if not rows:
+        print(f"{ANSI_DIM}  no saved chats yet — start one:  odeon chat <model>{ANSI_RESET}")
+        return
+    # Group preserving the global-index order (group order = first occurrence).
+    groups: dict[str, list[dict]] = {}
+    for row in rows:
+        groups.setdefault(row["model"], []).append(row)
+
+    print(f"{ANSI_DIM}  saved chats  ({len(rows)} total){ANSI_RESET}")
+    print()
+    for model_name, model_rows in groups.items():
+        print(f"  {ANSI_PURPLE}{model_name}{ANSI_RESET}")
+        for r in model_rows:
+            display = r["name"] if not _is_default_chat_name(r["name"]) else \
+                f"{ANSI_DIM}(unnamed){ANSI_RESET}"
+            stamp = _format_mtime(r["mtime"])
+            print(f"    {ANSI_CYAN}[{r['idx']}]{ANSI_RESET}  {display}"
+                  f"  {ANSI_DIM}· {r['turns']} turns · {stamp}{ANSI_RESET}")
+        print()
+    print(f"{ANSI_DIM}  resume:  odeon chat <N>"
+          f"   rename:  odeon chat rename <N> \"New Title\"{ANSI_RESET}")
+
+
+def render_dashboard() -> None:
+    """Print running servers (if any) + available models."""
+    running: list[tuple[str, dict]] = []
+    if RUNTIME_DIR.exists():
+        for state_path in sorted(RUNTIME_DIR.glob("*.json")):
+            try:
+                state = json.loads(state_path.read_text())
+            except (OSError, json.JSONDecodeError):
+                continue
+            pid = state.get("pid")
+            alive = pid_alive_root if state.get("privileged") else pid_alive
+            if pid and alive(pid):
+                running.append((state_path.stem, state))
+
+    if running:
+        print(f"{ANSI_DIM}  running servers{ANSI_RESET}")
+        print()
+        for name, state in running:
+            print(f"    {ANSI_CYAN}●{ANSI_RESET} {ANSI_PURPLE}{name}{ANSI_RESET}"
+                  f"  {ANSI_DIM}{state.get('endpoint','')}  ·  pid {state.get('pid')}{ANSI_RESET}")
+        print()
+
+    list_models()
+    print(f"{ANSI_DIM}  saved chats:  odeon chat   ·   full help:  odeon -h{ANSI_RESET}")
+
+
+def cmd_dashboard(args: argparse.Namespace) -> None:
+    render_dashboard()
+
+
+# --- config (pre-chat REPL) ----------------------------------------------
+
+SAMPLING_KEYS: dict[str, type] = {
+    "temperature": float,
+    "top_p": float,
+    "top_k": int,
+    "repeat_penalty": float,
+    "min_p": float,
+    "presence_penalty": float,
+    "frequency_penalty": float,
+}
+
+
+def render_config_state(model_name: str, manifest: dict, overrides: dict) -> None:
+    samp_base = manifest.get("sampling", {})
+    samp_over = overrides.get("sampling", {})
+    sys_base = manifest.get("template", {}).get("system_default", "")
+    sys_over = overrides.get("system_prompt")
+
+    print()
+    print(f"{ANSI_DIM}  ω  configuring {ANSI_RESET}{ANSI_PURPLE}{model_name}{ANSI_RESET}"
+          f"{ANSI_DIM}   (ephemeral — manifest unchanged){ANSI_RESET}")
+    print()
+    print(f"{ANSI_DIM}    sampling{ANSI_RESET}")
+    for key in SAMPLING_KEYS:
+        val = samp_over.get(key, samp_base.get(key))
+        if val is None:
+            continue
+        marker = f"  {ANSI_CYAN}*{ANSI_RESET}" if key in samp_over else ""
+        print(f"      {key:16s} {val}{marker}")
+    print()
+    sys_prompt = sys_over if sys_over is not None else sys_base
+    sys_marker = f"  {ANSI_CYAN}*{ANSI_RESET}" if sys_over is not None else ""
+    print(f"{ANSI_DIM}    system_prompt{ANSI_RESET}{sys_marker}")
+    if sys_prompt:
+        for line in sys_prompt.splitlines() or [""]:
+            print(f"      {line}")
+    else:
+        print(f"      {ANSI_DIM}(none){ANSI_RESET}")
+    print()
+
+
+def cmd_config(args: argparse.Namespace) -> None:
+    if args.model is None:
+        list_models()
+        return
+
+    model_dir = MODELS_DIR / args.model
+    manifest_path = model_dir / "manifest.toml"
+    if not manifest_path.exists():
+        die(f"no manifest at {manifest_path}")
+    manifest = load_toml(manifest_path)
+    overrides: dict = {"sampling": {}}
+
+    render_config_state(args.model, manifest, overrides)
+    print(f"{ANSI_DIM}    commands: set <key> <value> · prompt · show · chat · :quit{ANSI_RESET}")
+
+    while True:
+        try:
+            line = input(f"  {ANSI_PURPLE}ω>{ANSI_RESET} ").strip()
+        except EOFError:
+            print()
+            return
+        if not line:
+            continue
+        if line in (":quit", ":q"):
+            return
+
+        parts = line.split(None, 2)
+        verb = parts[0]
+
+        if verb == "set":
+            if len(parts) < 3:
+                print(f"{ANSI_DIM}    usage: set <key> <value>   keys: {', '.join(SAMPLING_KEYS)}{ANSI_RESET}")
+                continue
+            key, raw = parts[1], parts[2]
+            if key not in SAMPLING_KEYS:
+                print(f"{ANSI_DIM}    unknown key '{key}' — valid: {', '.join(SAMPLING_KEYS)}{ANSI_RESET}")
+                continue
+            try:
+                value = SAMPLING_KEYS[key](raw)
+            except ValueError:
+                print(f"{ANSI_DIM}    '{raw}' isn't a {SAMPLING_KEYS[key].__name__}{ANSI_RESET}")
+                continue
+            overrides["sampling"][key] = value
+            print(f"{ANSI_DIM}    {key} → {value}{ANSI_RESET}")
+
+        elif verb == "prompt":
+            print(f"{ANSI_DIM}    enter system prompt (double-Enter to commit, ':quit' to cancel):{ANSI_RESET}")
+            text = read_user_turn()
+            if text is None or not text.strip():
+                print(f"{ANSI_DIM}    cancelled — system prompt unchanged{ANSI_RESET}")
+            else:
+                overrides["system_prompt"] = text
+                print(f"{ANSI_DIM}    system_prompt updated ({len(text)} chars){ANSI_RESET}")
+
+        elif verb == "show":
+            render_config_state(args.model, manifest, overrides)
+
+        elif verb == "chat":
+            _run_chat_session(args.model, overrides=overrides, no_autostart=False)
+            return
+
+        else:
+            print(f"{ANSI_DIM}    unknown command '{verb}' — try: set, prompt, show, chat, :quit{ANSI_RESET}")
+
+
+# --- pull (HuggingFace fetch with retry + custom progress) -----------------
+
+HF_URL_RE = re.compile(
+    r"https://huggingface\.co/([^/]+)/([^/]+)/resolve/[^/]+/(.+)"
+)
+
+PROGRESS_SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+PROGRESS_FILL = "▰"
+PROGRESS_EMPTY = "▱"
+
+
+def human_bytes(n: float) -> str:
+    if n < 1024:
+        return f"{int(n)} B"
+    for unit in ("KB", "MB", "GB", "TB"):
+        n /= 1024
+        if n < 1024:
+            return f"{n:.1f} {unit}"
+    return f"{n:.1f} PB"
+
+
+def format_eta(seconds: float) -> str:
+    if seconds <= 0 or seconds > 60 * 60 * 24:
+        return "—"
+    s = int(seconds)
+    if s < 60:
+        return f"{s:02d}s"
+    if s < 3600:
+        return f"{s // 60:02d}:{s % 60:02d}"
+    return f"{s // 3600}h{(s % 3600) // 60:02d}m"
+
+
+def infer_model_name(repo: str) -> str:
+    """Turn 'LFM2-1.2B-GGUF' → 'lfm2-1.2b'."""
+    name = re.sub(r"[-_]?GGUF$", "", repo, flags=re.IGNORECASE)
+    return name.lower()
+
+
+def head_content_length(url: str) -> int | None:
+    """Use curl -IL to walk redirects and return the final Content-Length."""
+    try:
+        result = subprocess.run(
+            ["curl", "-sIL", "--max-time", "30", url],
+            capture_output=True, text=True, timeout=35,
+        )
+    except (subprocess.TimeoutExpired, FileNotFoundError):
+        return None
+    # Walk in reverse so the final response wins over redirects.
+    for line in reversed(result.stdout.splitlines()):
+        if line.lower().startswith("content-length:"):
+            try:
+                return int(line.split(":", 1)[1].strip())
+            except ValueError:
+                continue
+    return None
+
+
+def build_progress_line(spinner_idx: int, cur: int, total: int | None,
+                        speed: float, done: bool = False) -> str:
+    """Compose one progress line sized to fit the current terminal width.
+    Degrades suffix verbosity → drops the bar → bare pct, in that order."""
+    budget = shutil.get_terminal_size((80, 24)).columns - 1  # 1 cell of slack to avoid wrap
+
+    if done:
+        spinner_str = f"{ANSI_CYAN}●{ANSI_RESET}"
+    else:
+        spinner_str = f"{ANSI_PURPLE}{PROGRESS_SPINNER[spinner_idx]}{ANSI_RESET}"
+
+    if not total:
+        full = f"{human_bytes(cur)}  ·  {human_bytes(speed)}/s"
+        short = human_bytes(cur)
+        # "  X  " (5) + suffix
+        suffix = full if 5 + len(full) <= budget else short
+        return f"  {spinner_str}  {ANSI_DIM}{suffix}{ANSI_RESET}"
+
+    frac = min(1.0, cur / total)
+    pct_str = f"{frac * 100:5.1f}%"  # 6 visible chars
+
+    if speed > 0:
+        eta = format_eta((total - cur) / speed)
+        full_suffix = (f"{human_bytes(cur)} / {human_bytes(total)}"
+                       f"  ·  {human_bytes(speed)}/s  ·  eta {eta}")
+    else:
+        full_suffix = f"{human_bytes(cur)} / {human_bytes(total)}"
+    medium_suffix = f"{human_bytes(cur)}/{human_bytes(total)}"
+
+    # Layout visible chars: "  X  BAR  PCT[  SUFFIX]"
+    # Fixed (non-bar, non-suffix): 2 + 1 + 2 + 2 + 6 = 13
+    fixed_no_suffix = 13
+    for suffix in (full_suffix, medium_suffix, ""):
+        sep = 2 if suffix else 0
+        max_bar = budget - fixed_no_suffix - sep - len(suffix)
+        bar_w = min(30, max_bar)
+        if bar_w >= 8:
+            filled = int(bar_w * frac)
+            bar = (
+                f"{ANSI_CYAN}{PROGRESS_FILL * filled}{ANSI_RESET}"
+                f"{ANSI_DIM}{PROGRESS_EMPTY * (bar_w - filled)}{ANSI_RESET}"
+            )
+            line = f"  {spinner_str}  {bar}  {pct_str}"
+            if suffix:
+                line += f"  {ANSI_DIM}{suffix}{ANSI_RESET}"
+            return line
+
+    # Terminal too narrow for a bar — bare percent
+    return f"  {spinner_str}  {pct_str}"
+
+
+def render_pull_progress(out_path: Path, total: int | None, proc: subprocess.Popen) -> None:
+    """Poll the output file's size while curl runs; redraw a single line in place."""
+    last_bytes = 0
+    last_time = time.time()
+    speed = 0.0
+    spinner_idx = 0
+
+    while proc.poll() is None:
+        cur = out_path.stat().st_size if out_path.exists() else 0
+        now = time.time()
+        dt = now - last_time
+        if dt >= 0.25:
+            inst = max(0.0, (cur - last_bytes) / dt)
+            speed = inst if speed == 0.0 else (0.6 * speed + 0.4 * inst)
+            last_bytes = cur
+            last_time = now
+
+        line = build_progress_line(spinner_idx, cur, total, speed)
+        sys.stdout.write("\r" + line + "\033[K")
+        sys.stdout.flush()
+        spinner_idx = (spinner_idx + 1) % len(PROGRESS_SPINNER)
+        time.sleep(0.1)
+
+    if out_path.exists():
+        final_size = out_path.stat().st_size
+        line = build_progress_line(0, final_size, total, 0, done=True)
+        sys.stdout.write("\r" + line + "\033[K")
+        sys.stdout.flush()
+
+
+def cmd_pull(args: argparse.Namespace) -> None:
+    url = args.url
+    if "huggingface.co" not in url:
+        die("URL must point to huggingface.co")
+    url = url.replace("/blob/", "/resolve/")
+
+    m = HF_URL_RE.match(url)
+    if not m:
+        die(f"can't parse HF URL: {url}\n"
+            f"      expected: https://huggingface.co/<owner>/<repo>/resolve/<branch>/<file>")
+    owner, repo, file_path = m.group(1), m.group(2), m.group(3)
+
+    name = args.into or infer_model_name(repo)
+    out_dir = MODELS_DIR / name
+    out_path = out_dir / "weights.gguf"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    total = head_content_length(url)
+
+    print(f"  ◎ pulling  {ANSI_PURPLE}{owner}/{repo}{ANSI_RESET} : "
+          f"{ANSI_CYAN}{file_path}{ANSI_RESET}")
+    print(f"       into  {ANSI_DIM}{out_path}{ANSI_RESET}")
+    if total:
+        print(f"       size  {ANSI_DIM}{human_bytes(total)}{ANSI_RESET}")
+    if out_path.exists():
+        existing = out_path.stat().st_size
+        if total and existing >= total:
+            print(f"       {ANSI_DIM}already complete ({human_bytes(existing)}) — curl will verify and exit{ANSI_RESET}")
+        else:
+            print(f"       {ANSI_DIM}resuming from {human_bytes(existing)}{ANSI_RESET}")
+    print()
+
+    cmd = [
+        "curl", "-L", "-C", "-",
+        "--retry", "50", "--retry-delay", "5", "--retry-all-errors",
+        "-s", "-o", str(out_path),
+        url,
+    ]
+    proc = subprocess.Popen(cmd)
+
+    try:
+        render_pull_progress(out_path, total, proc)
+    except KeyboardInterrupt:
+        print(f"\n  {ANSI_DIM}[interrupted — partial file kept; rerun the same command to resume]{ANSI_RESET}")
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        sys.exit(130)
+
+    proc.wait()
+    print()
+
+    if proc.returncode != 0:
+        die(f"curl exited with code {proc.returncode}", code=proc.returncode)
+
+    final_size = out_path.stat().st_size
+    print(f"  {ANSI_CYAN}◎{ANSI_RESET}  pulled  {human_bytes(final_size)}  →  {out_path}")
+
+    manifest_path = out_dir / "manifest.toml"
+    if manifest_path.exists():
+        print(f"     {ANSI_DIM}manifest.toml exists — left as-is{ANSI_RESET}")
+        return
+    try:
+        path, summary = scaffold_manifest(out_dir, source_url=url)
+    except Exception as e:
+        print(f"     {ANSI_DIM}(scaffold skipped: {e}){ANSI_RESET}")
+        return
+    print(f"  {ANSI_CYAN}◎{ANSI_RESET}  scaffolded manifest from GGUF header")
+    print(f"     {ANSI_DIM}family={summary['family']}  ·  "
+          f"quant={summary['quantization']}  ·  ctx={summary['context_size']}  ·  "
+          f"template={summary['preset']}{ANSI_RESET}")
+    print(f"     {ANSI_DIM}sampling={summary['sampling_profile']}  ·  "
+          f"thinking={'on' if summary['capabilities']['thinking_blocks'] else 'off'}  ·  "
+          f"tools={summary['capabilities']['tool_format']}{ANSI_RESET}")
+    print(f"     {ANSI_DIM}edit {path} to tune sampling / threads / kv-cache{ANSI_RESET}")
+
+
+# --- scaffold (build manifest.toml from GGUF header) ----------------------
+
+GGUF_MAGIC = b"GGUF"
+
+(GGUF_T_UINT8, GGUF_T_INT8, GGUF_T_UINT16, GGUF_T_INT16, GGUF_T_UINT32,
+ GGUF_T_INT32, GGUF_T_FLOAT32, GGUF_T_BOOL, GGUF_T_STRING, GGUF_T_ARRAY,
+ GGUF_T_UINT64, GGUF_T_INT64, GGUF_T_FLOAT64) = range(13)
+
+_GGUF_SCALAR_FMT: dict[int, tuple[str, int]] = {
+    GGUF_T_UINT8:   ("<B", 1), GGUF_T_INT8:  ("<b", 1),
+    GGUF_T_UINT16:  ("<H", 2), GGUF_T_INT16: ("<h", 2),
+    GGUF_T_UINT32:  ("<I", 4), GGUF_T_INT32: ("<i", 4),
+    GGUF_T_FLOAT32: ("<f", 4), GGUF_T_BOOL:  ("<B", 1),
+    GGUF_T_UINT64:  ("<Q", 8), GGUF_T_INT64: ("<q", 8),
+    GGUF_T_FLOAT64: ("<d", 8),
+}
+
+# Mirrors llama.cpp's LLAMA_FTYPE_* enum (the common ones).
+GGUF_FTYPE_LABELS = {
+    0: "F32",     1: "F16",     2: "Q4_0",    3: "Q4_1",
+    7: "Q8_0",    8: "Q5_0",    9: "Q5_1",   10: "Q2_K",
+    11: "Q3_K_S", 12: "Q3_K_M", 13: "Q3_K_L",
+    14: "Q4_K_S", 15: "Q4_K_M", 16: "Q5_K_S", 17: "Q5_K_M", 18: "Q6_K",
+    19: "IQ2_XXS", 20: "IQ2_XS", 21: "Q2_K_S",
+    22: "IQ3_XS", 23: "IQ3_XXS", 24: "IQ1_S", 25: "IQ4_NL",
+    26: "IQ3_S",  27: "IQ3_M",  28: "IQ2_S",  29: "IQ2_M",
+    30: "IQ4_XS", 31: "IQ1_M",  32: "BF16",
+}
+
+
+def _read_gguf_string(f) -> str:
+    length = struct.unpack("<Q", f.read(8))[0]
+    return f.read(length).decode("utf-8", errors="replace")
+
+
+def _skip_gguf_string(f) -> None:
+    length = struct.unpack("<Q", f.read(8))[0]
+    f.seek(length, 1)
+
+
+def _read_gguf_value(f, type_: int):
+    if type_ == GGUF_T_STRING:
+        return _read_gguf_string(f)
+    if type_ == GGUF_T_ARRAY:
+        elem_type = struct.unpack("<I", f.read(4))[0]
+        count = struct.unpack("<Q", f.read(8))[0]
+        if elem_type == GGUF_T_STRING:
+            # Vocab-shaped — skip contents, just note count
+            for _ in range(count):
+                _skip_gguf_string(f)
+            return f"<{count} strings>"
+        if elem_type == GGUF_T_ARRAY:
+            for _ in range(count):
+                _read_gguf_value(f, elem_type)
+            return f"<{count} nested arrays>"
+        fmt, sz = _GGUF_SCALAR_FMT[elem_type]
+        data = f.read(sz * count)
+        if count <= 32:
+            return list(struct.unpack(f"<{count}{fmt[1:]}", data))
+        return f"<{count}x{fmt[1:]}>"
+    fmt, sz = _GGUF_SCALAR_FMT[type_]
+    val = struct.unpack(fmt, f.read(sz))[0]
+    return bool(val) if type_ == GGUF_T_BOOL else val
+
+
+def read_gguf_metadata(path: Path) -> dict:
+    """Parse only the metadata KV section of a GGUF; tensor data untouched."""
+    with path.open("rb") as f:
+        magic = f.read(4)
+        if magic != GGUF_MAGIC:
+            raise ValueError(f"not a GGUF file (magic was {magic!r})")
+        version = struct.unpack("<I", f.read(4))[0]
+        if version < 2:
+            raise ValueError(f"unsupported GGUF version {version}")
+        struct.unpack("<Q", f.read(8))  # tensor_count — unused
+        kv_count = struct.unpack("<Q", f.read(8))[0]
+        meta: dict = {}
+        for _ in range(kv_count):
+            key = _read_gguf_string(f)
+            type_ = struct.unpack("<I", f.read(4))[0]
+            try:
+                meta[key] = _read_gguf_value(f, type_)
+            except Exception as e:
+                meta[key] = f"<error: {e}>"
+                break
+        return meta
+
+
+def _toml_escape(s: str) -> str:
+    return s.replace("\\", "\\\\").replace('"', '\\"')
+
+
+# Sampling defaults per architecture family. Sourced from each model's
+# README/generation_config recommendations. Fallback below if no match.
+_SAMPLING_PROFILES: dict[str, dict] = {
+    "qwen3":   {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "repeat_penalty": 1.0},
+    "qwen35":  {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "repeat_penalty": 1.0},
+    "qwen2":   {"temperature": 0.7, "top_p": 0.8,  "top_k": 20, "repeat_penalty": 1.05},
+    "llama":   {"temperature": 0.7, "top_p": 0.9,  "top_k": 40, "repeat_penalty": 1.0},
+    "mistral": {"temperature": 0.7, "top_p": 0.95, "top_k": 40, "repeat_penalty": 1.0},
+    "gemma":   {"temperature": 1.0, "top_p": 0.95, "top_k": 64, "repeat_penalty": 1.0},
+    "lfm2":    {"temperature": 0.7, "top_p": 0.9,  "top_k": 40, "repeat_penalty": 1.05},
+}
+_SAMPLING_FALLBACK = {"temperature": 0.7, "top_p": 0.9, "top_k": 40, "repeat_penalty": 1.05}
+
+
+def infer_sampling(arch: str) -> tuple[dict, str | None]:
+    """Pick a sampling profile by architecture; return (profile, matched_key)."""
+    a = (arch or "").lower()
+    for key in sorted(_SAMPLING_PROFILES, key=len, reverse=True):
+        if key in a:
+            return dict(_SAMPLING_PROFILES[key]), key
+    return dict(_SAMPLING_FALLBACK), None
+
+
+def infer_capabilities(chat_template: str | None) -> dict:
+    """Inspect the embedded Jinja chat template for behavior signals.
+    Returns dict with thinking_blocks/thinking_tags/tool_calling/tool_format."""
+    caps = {
+        "tool_calling": False,
+        "tool_format": "none",
+        "thinking_blocks": False,
+        "thinking_tags": [],
+        "vision": False,
+    }
+    if not chat_template:
+        return caps
+
+    tpl = chat_template
+
+    if "<think>" in tpl or "</think>" in tpl:
+        caps["thinking_blocks"] = True
+        caps["thinking_tags"] = ["<think>", "</think>"]
+
+    # Tool-call indicators: template branches on message.tool_calls / tools arg.
+    has_tools = ("tool_calls" in tpl) or ("'tools'" in tpl) or ('"tools"' in tpl)
+    if has_tools:
+        caps["tool_calling"] = True
+        # Derive a format hint from the wrapper tags the template emits.
+        if "<tool_call>" in tpl:
+            caps["tool_format"] = "hermes"   # Qwen / Nous Hermes style
+        elif "<|python_tag|>" in tpl:
+            caps["tool_format"] = "llama3"
+        elif "[TOOL_CALLS]" in tpl:
+            caps["tool_format"] = "mistral"
+        elif "<start_of_turn>tool" in tpl or "tool_code" in tpl:
+            caps["tool_format"] = "gemma"
+        else:
+            caps["tool_format"] = "generic"
+
+    return caps
+
+
+def _format_caps_toml(caps: dict) -> str:
+    tags = caps.get("thinking_tags") or []
+    tags_toml = "[]" if not tags else "[" + ", ".join(f'"{_toml_escape(t)}"' for t in tags) + "]"
+    return (
+        f'tool_calling    = {"true" if caps["tool_calling"] else "false"}\n'
+        f'tool_format     = "{caps["tool_format"]}"\n'
+        f'thinking_blocks = {"true" if caps["thinking_blocks"] else "false"}\n'
+        f'thinking_tags   = {tags_toml}\n'
+        f'vision          = {"true" if caps["vision"] else "false"}\n'
+    )
+
+
+def _format_sampling_toml(samp: dict) -> str:
+    lines = []
+    for k in ("temperature", "top_p", "min_p", "top_k", "repeat_penalty"):
+        if k in samp:
+            v = samp[k]
+            if isinstance(v, float):
+                lines.append(f'{k:<14} = {v}')
+            else:
+                lines.append(f'{k:<14} = {v}')
+    return "\n".join(lines) + "\n"
+
+
+def scaffold_manifest(model_dir: Path, source_url: str | None = None,
+                      overwrite: bool = False) -> tuple[Path, dict]:
+    """Emit manifest.toml from the GGUF header. Returns (path, summary)."""
+    weights = model_dir / "weights.gguf"
+    if not weights.exists():
+        raise FileNotFoundError(f"no weights.gguf in {model_dir}")
+    manifest_path = model_dir / "manifest.toml"
+    if manifest_path.exists() and not overwrite:
+        raise FileExistsError(f"{manifest_path} exists")
+
+    meta = read_gguf_metadata(weights)
+    arch = meta.get("general.architecture") or "unknown"
+    display_name = meta.get("general.name") or arch
+    ftype = meta.get("general.file_type")
+    quant = (GGUF_FTYPE_LABELS.get(ftype, f"ftype_{ftype}")
+             if ftype is not None else "unknown")
+    native_ctx = (meta.get(f"{arch}.context_length")
+                  or meta.get("general.context_length") or 4096)
+    # llama.cpp allocates the full KV cache upfront for `-c`. The GGUF's
+    # native context is a *ceiling* — at 128K+ it can demand tens of GB
+    # of KV before any inference starts, which kills Termux. Scaffold at
+    # a chat-realistic default and surface the model's ceiling as a comment
+    # so the user knows they can raise it deliberately.
+    SCAFFOLD_CTX_DEFAULT = 16384
+    ctx_len = min(int(native_ctx), SCAFFOLD_CTX_DEFAULT)
+    chat_template = meta.get("tokenizer.chat_template")
+    if not isinstance(chat_template, str):
+        chat_template = None
+    preset = "embedded" if chat_template else "chatml"
+    caps = infer_capabilities(chat_template)
+    samp, samp_match = infer_sampling(arch)
+    today = _dt.date.today().isoformat()
+    src_line = f'source  = "{_toml_escape(source_url)}"\n' if source_url else ""
+
+    samp_comment = (f"# sampling defaults from {samp_match}-family profile"
+                    if samp_match else
+                    "# generic sampling defaults — tune per model README")
+    caps_comment_bits = []
+    if caps["thinking_blocks"]:
+        caps_comment_bits.append("thinking detected in chat_template")
+    if caps["tool_calling"]:
+        caps_comment_bits.append(f"tool-calls detected ({caps['tool_format']})")
+    caps_comment = ("# " + "; ".join(caps_comment_bits)
+                    if caps_comment_bits else
+                    "# no thinking/tool markers found in chat_template")
+
+    text = f'''# Odeon manifest — {display_name}
+# Scaffolded from GGUF header on {today}. Hand-tune as needed.
+
+[model]
+name         = "{_toml_escape(display_name)}"
+family       = "{arch}"
+quantization = "{quant}"
+weights      = "weights.gguf"
+
+[template]
+# preset = "embedded" → use the chat_template baked into the GGUF (via --jinja)
+preset         = "{preset}"
+system_default = "You are a helpful, concise assistant."
+
+[runtime]
+context_size    = {ctx_len}    # model supports up to {native_ctx} — raise deliberately, KV cache grows linearly
+n_gpu_layers    = 0
+flash_attention = true
+threads         = 4            # Tensor G2: 2× Cortex-X2 + 2× Cortex-A78 perf cores (avoid the 4× A55 efficiency cores)
+mmap            = true         # flip to false if Android's OOM killer terminates the engine on large weights
+# lock_in_ram   = "auto"     # auto-fit: lock model in RAM if (model + ~1.5 GB inference + 500 MB reserve) fits
+# kv_cache_type_k = "q8_0"   # enable if context fills memory
+# kv_cache_type_v = "q8_0"
+
+[sampling]
+{samp_comment}
+{_format_sampling_toml(samp)}
+[capabilities]
+{caps_comment}
+{_format_caps_toml(caps)}
+[docs]
+{src_line}fetched = "{today}"
+'''
+
+    if manifest_path.exists() and overwrite:
+        manifest_path.rename(manifest_path.with_suffix(".toml.bak"))
+    manifest_path.write_text(text)
+    return manifest_path, {
+        "family": arch,
+        "name": display_name,
+        "quantization": quant,
+        "context_size": ctx_len,
+        "preset": preset,
+        "sampling_profile": samp_match or "generic",
+        "capabilities": caps,
+    }
+
+
+def cmd_scaffold(args: argparse.Namespace) -> None:
+    if args.model is None:
+        list_models()
+        return
+    model_dir = MODELS_DIR / args.model
+    if not model_dir.exists():
+        die(f"no model folder at {model_dir}")
+    try:
+        path, summary = scaffold_manifest(model_dir, overwrite=args.overwrite)
+    except FileExistsError as e:
+        die(f"{e} — pass --overwrite to replace (old file moves to .toml.bak)", code=3)
+    except (FileNotFoundError, ValueError) as e:
+        die(str(e))
+    print(f"  {ANSI_CYAN}◎{ANSI_RESET}  scaffolded  "
+          f"{ANSI_PURPLE}{args.model}{ANSI_RESET}  →  {path}")
+    print(f"     {ANSI_DIM}family={summary['family']}  ·  "
+          f"quant={summary['quantization']}  ·  ctx={summary['context_size']}  ·  "
+          f"template={summary['preset']}{ANSI_RESET}")
+    print(f"     {ANSI_DIM}sampling={summary['sampling_profile']}  ·  "
+          f"thinking={'on' if summary['capabilities']['thinking_blocks'] else 'off'}  ·  "
+          f"tools={summary['capabilities']['tool_format']}{ANSI_RESET}")
+
+
+def cmd_stop(args: argparse.Namespace) -> None:
+    if args.model is None:
+        list_models()
+        return
+
+    state_path = RUNTIME_DIR / f"{args.model}.json"
+    if not state_path.exists():
+        die(f"no state file for '{args.model}' — not running (or never started)", code=3)
+    state = json.loads(state_path.read_text())
+    pid = state.get("pid")
+    privileged = state.get("privileged", False)
+    alive = pid_alive_root if privileged else pid_alive
+    send = (lambda p, s: kill_root(p, s)) if privileged else (lambda p, s: os.kill(p, s))
+
+    if not pid:
+        state_path.unlink(missing_ok=True)
+        die(f"state file for '{args.model}' had no pid — removed stale file", code=2)
+
+    if not alive(pid):
+        state_path.unlink(missing_ok=True)
+        print(f"  ◎ {args.model}  was not running (pid {pid} dead) — cleared state file")
+        return
+
+    send(pid, signal.SIGTERM)
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        if not alive(pid):
+            break
+        time.sleep(0.1)
+
+    escalated = False
+    if alive(pid):
+        send(pid, signal.SIGKILL)
+        escalated = True
+        time.sleep(0.2)
+
+    # Also clean up the su client if it's still hanging around.
+    if privileged and state.get("client_pid"):
+        try:
+            os.kill(state["client_pid"], signal.SIGTERM)
+        except (OSError, ProcessLookupError):
+            pass
+
+    state_path.unlink(missing_ok=True)
+    note = "  (SIGKILL — didn't respond to SIGTERM in 5s)" if escalated else ""
+    root_note = "  [root]" if privileged else ""
+    print(f"  ◎ {args.model}  stopped  pid {pid}{note}{root_note}")
+
+
+def cmd_chat(args: argparse.Namespace, overrides: dict | None = None) -> None:
+    """Dispatcher for the chat surface:
+        odeon chat                          → list saved chats (numbered)
+        odeon chat <N>                      → resume chat by index
+        odeon chat rename <N> "New Title"   → rename chat by index
+        odeon chat <model>                  → start a new chat with <model>
+    """
+    targets: list[str] = getattr(args, "targets", None) or []
+    if not targets:
+        render_chat_list()
+        return
+
+    if targets[0] == "rename":
+        if len(targets) < 3:
+            die('usage: odeon chat rename <index> "New Title"', code=2)
+        try:
+            idx = int(targets[1])
+        except ValueError:
+            die(f"chat index must be an integer (got {targets[1]!r})", code=2)
+        new_title = " ".join(targets[2:])
+        rename_chat_by_index(idx, new_title)
+        return
+
+    first = targets[0]
+    if first.isdigit():
+        idx = int(first)
+        rows = list_saved_chats()
+        if not (1 <= idx <= len(rows)):
+            die(f"chat index {idx} out of range (have {len(rows)} saved chats)", code=2)
+        row = rows[idx - 1]
+        return _run_chat_session(row["model"], overrides=overrides,
+                                 no_autostart=getattr(args, "no_autostart", False),
+                                 resume_path=row["path"])
+
+    return _run_chat_session(first, overrides=overrides,
+                             no_autostart=getattr(args, "no_autostart", False),
+                             resume_path=None,
+                             continue_latest=getattr(args, "continue_", False))
+
+
+def rename_chat_by_index(idx: int, new_title: str) -> None:
+    rows = list_saved_chats()
+    if not (1 <= idx <= len(rows)):
+        die(f"chat index {idx} out of range (have {len(rows)} saved chats)", code=2)
+    row = rows[idx - 1]
+    src: Path = row["path"]
+    slug = _sanitize_chat_name(new_title)
+    dst = src.with_name(f"{slug}.csv")
+    if dst.exists() and dst != src:
+        die(f"a chat named '{slug}' already exists for {row['model']}", code=2)
+    src.rename(dst)
+    print(f"  {ANSI_CYAN}◎{ANSI_RESET}  renamed  "
+          f"{ANSI_DIM}{row['model']}/{ANSI_RESET}{ANSI_PURPLE}{row['name']}{ANSI_RESET}"
+          f"  →  {ANSI_PURPLE}{slug}{ANSI_RESET}")
+
+
+def _run_chat_session(model_name: str,
+                      overrides: dict | None = None,
+                      no_autostart: bool = False,
+                      resume_path: Path | None = None,
+                      continue_latest: bool = False) -> None:
+    model_dir = MODELS_DIR / model_name
+    manifest_path = model_dir / "manifest.toml"
+    if not manifest_path.exists():
+        die(f"no manifest at {manifest_path}")
+    manifest = load_toml(manifest_path)
+
+    overrides = overrides or {}
+    sampling_overrides: dict = overrides.get("sampling") or {}
+    system_prompt = overrides.get("system_prompt") \
+        or manifest.get("template", {}).get("system_default")
+
+    endpoint = find_or_start_server(model_name, autostart=not no_autostart)
+
+    caps = manifest.get("capabilities", {}) or {}
+    thinking_tags = caps.get("thinking_tags") if caps.get("thinking_blocks") else None
+
+    resume_src: Path | None = resume_path
+    if resume_src is None and continue_latest:
+        resume_src = find_latest_transcript(model_name)
+        if resume_src is None:
+            die(f"no prior transcript found for {model_name} under chats/")
+    resume_msgs: list[dict] = replay_transcript(resume_src) if resume_src else []
+
+    transcript_path, writer, transcript = open_transcript(model_name)
+    seq = 0
+
+    messages: list[dict] = []
+    if resume_msgs:
+        messages = list(resume_msgs)
+        for m in resume_msgs:
+            append_turn(writer, transcript, seq, m["role"], m["content"])
+            seq += 1
+    elif system_prompt:
+        messages.append({"role": "system", "content": system_prompt})
+        append_turn(writer, transcript, seq, "system", system_prompt)
+        seq += 1
+
+    last_thinking: str | None = None
+    last_think_duration: float | None = None
+
+    print(f"{ANSI_DIM}  ◎ {model_name}  ←  {endpoint}{ANSI_RESET}")
+    if resume_src is not None:
+        print(f"{ANSI_DIM}     resumed: {resume_src.name} ({len(resume_msgs)} turns){ANSI_RESET}")
+    print(f"{ANSI_DIM}     transcript: {transcript_path}{ANSI_RESET}")
+    hint_extra = "   fold thinking: any key   :t = re-expand" if thinking_tags else ""
+    print(f"{ANSI_DIM}     submit: blank line (double-Enter)   edit: ':edit'   exit: ':quit' or Ctrl-D{hint_extra}{ANSI_RESET}")
+
+    try:
+        while True:
+            print()
+            print(role_header("you", ANSI_PURPLE))
+            user_text = read_user_turn()
+            if user_text is None:
+                print(role_footer(ANSI_PURPLE))
+                break
+            user_text = user_text.strip("\n")
+            if not user_text:
+                continue
+
+            # Line-input "hotkey": `:t` / `:think` expands the last thinking block.
+            verb = user_text.strip().lower()
+            if verb in (":t", ":think"):
+                print(role_footer(ANSI_PURPLE))
+                if last_thinking:
+                    dur = f" ({last_think_duration:.1f}s)" if last_think_duration else ""
+                    print(f"\n  {ANSI_DIM}▾ last thought{dur}{ANSI_RESET}")
+                    print(f"{ANSI_DIM}{last_thinking}{ANSI_RESET}")
+                else:
+                    print(f"\n  {ANSI_DIM}(no thinking captured yet){ANSI_RESET}")
+                continue
+
+            print(role_footer(ANSI_PURPLE))
+            messages.append({"role": "user", "content": user_text})
+            append_turn(writer, transcript, seq, "user", user_text)
+            seq += 1
+
+            print()
+            print(role_header("assistant", ANSI_CYAN))
+            result = stream_assistant_turn(endpoint, messages, sampling_overrides,
+                                           thinking_tags=thinking_tags)
+            assistant_text = result["visible"]
+            if result.get("thinking"):
+                last_thinking = result["thinking"]
+                last_think_duration = result.get("duration_s")
+            if not assistant_text.endswith("\n"):
+                print()
+            print(role_footer(ANSI_CYAN))
+            messages.append({"role": "assistant", "content": assistant_text})
+            append_turn(writer, transcript, seq, "assistant", assistant_text)
+            seq += 1
+    except KeyboardInterrupt:
+        print()
+    finally:
+        transcript.close()
+        print(f"\n{ANSI_DIM}  ◎ transcript saved: {transcript_path}{ANSI_RESET}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(prog="odeon", description="Ω — local model dispatcher")
+    parser.set_defaults(func=cmd_dashboard)
+    sub = parser.add_subparsers(dest="cmd", required=False)
+
+    p_run = sub.add_parser("run", help="launch a model as a background HTTP service")
+    p_run.add_argument("model", help="model name (must match models/<name>/)")
+    p_run.add_argument("--port", type=int, default=None, help="override engine port")
+    p_run.add_argument("--foreground", "-f", action="store_true",
+                       help="exec the engine directly in the foreground (no detach, no state file)")
+    p_run.add_argument("--json", action="store_true",
+                       help="machine-readable output (for agent callers)")
+    p_run.set_defaults(func=cmd_run)
+
+    p_chat = sub.add_parser("chat", help="list saved chats, start a new one, or resume by index")
+    p_chat.add_argument("targets", nargs="*",
+                        help='no args = list saved chats; <N> = resume chat #N; '
+                             '<model> = new chat with model; '
+                             'rename <N> "New Title" = rename chat #N')
+    p_chat.add_argument("--no-autostart", action="store_true",
+                        help="require a server to already be running (don't auto-start one)")
+    p_chat.add_argument("--continue", dest="continue_", action="store_true",
+                        help="when starting a new chat with <model>, replay the most recent transcript")
+    p_chat.set_defaults(func=cmd_chat)
+
+    p_config = sub.add_parser("config", help="interactively tweak sampling + prompt, then chat")
+    p_config.add_argument("model", nargs="?", default=None,
+                          help="model name (must match models/<name>/); omit to list available")
+    p_config.set_defaults(func=cmd_config)
+
+    p_pull = sub.add_parser("pull", help="fetch a GGUF from HuggingFace with retry + resume")
+    p_pull.add_argument("url", help="https://huggingface.co/<owner>/<repo>/resolve/<branch>/<file>")
+    p_pull.add_argument("--into", default=None,
+                        help="model folder name (default: inferred from repo, lowercased, '-GGUF' stripped)")
+    p_pull.set_defaults(func=cmd_pull)
+
+    p_scaffold = sub.add_parser("scaffold",
+                                 help="write manifest.toml from a GGUF header")
+    p_scaffold.add_argument("model", nargs="?", default=None,
+                            help="model name (must match models/<name>/); omit to list available")
+    p_scaffold.add_argument("--overwrite", action="store_true",
+                            help="replace existing manifest.toml (old file moves to .toml.bak)")
+    p_scaffold.set_defaults(func=cmd_scaffold)
+
+    p_stop = sub.add_parser("stop", help="stop a running model server")
+    p_stop.add_argument("model", nargs="?", default=None,
+                        help="model name (must match models/<name>/); omit to list available")
+    p_stop.set_defaults(func=cmd_stop)
+
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

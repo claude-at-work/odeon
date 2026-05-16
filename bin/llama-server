@@ -1,0 +1,28 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# odeon — llama-server launcher
+#
+# Absolute interpreter path: under `su -c` the magisk shell drops Termux's
+# LD_PRELOAD (libtermux-exec), so /usr/bin/env stops resolving and the
+# usual `#!/usr/bin/env bash` shebang fails. Naming the bash binary
+# directly works for both user and root invocations.
+#
+# Wraps the upstream llama.cpp build at ~/repos/llama-b9113. That binary
+# needs LD_LIBRARY_PATH pointed at its sibling .so files (libggml-base.so,
+# libggml-cpu-android_armv8.2_2.so, etc) to load its CPU backend.
+#
+# Switched from ik_llama.cpp → upstream b9113 because ik_llama lacks
+# LFM2 architecture support. See journal entry 2026-05-14.
+
+set -euo pipefail
+
+# Under su, HOME defaults to "/" — fall back to the Termux home so the
+# engine dir resolves consistently from both contexts.
+: "${HOME:=/data/data/com.termux/files/home}"
+if [ "$HOME" = "/" ]; then
+    HOME=/data/data/com.termux/files/home
+fi
+
+ENGINE_DIR="$HOME/repos/llama-b9113"
+
+exec env LD_LIBRARY_PATH="$ENGINE_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+    "$ENGINE_DIR/llama-server" "$@"

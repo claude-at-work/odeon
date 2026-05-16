@@ -1,0 +1,19 @@
+# Weights — large, re-pullable from HuggingFace
+*.gguf
+models/
+
+# Runtime state — ephemeral PIDs and logs
+.runtime/
+
+# Chat transcripts — personal, growing, reproducible
+chats/
+
+# Personal development journal
+journal.md
+
+# Python bytecode
+__pycache__/
+*.pyc
+
+# Engine binary if it ever lands here (lives at ~/repos/llama-b9113/)
+llama-server.bin

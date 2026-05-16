@@ -1,0 +1,14 @@
+# Odeon — global config
+
+[engine]
+binary = "~/odeon/bin/llama-server"   # wrapper script — sets LD_LIBRARY_PATH, execs upstream b9113
+host = "127.0.0.1"
+default_port = 8080
+
+[paths]
+models  = "~/odeon/models"
+presets = "~/odeon/presets"
+chats   = "~/odeon/chats"
+
+[defaults]
+# default_model = ""    # set once model #1 exists

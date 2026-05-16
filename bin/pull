@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# odeon pull — fetch a file from a HuggingFace repo with resume + retry.
+#
+# usage:
+#   pull <hf-repo> <filename> <output-path>
+#
+# example:
+#   pull LiquidAI/LFM2-1.2B-GGUF LFM2-1.2B-F16.gguf ~/odeon/models/lfm2-1.2b/weights.gguf
+
+set -euo pipefail
+
+if [[ $# -ne 3 ]]; then
+    cat >&2 <<EOF
+usage: $(basename "$0") <hf-repo> <filename> <output-path>
+
+example:
+  $(basename "$0") LiquidAI/LFM2-1.2B-GGUF LFM2-1.2B-F16.gguf weights.gguf
+EOF
+    exit 2
+fi
+
+repo="$1"
+filename="$2"
+out="$3"
+
+url="https://huggingface.co/${repo}/resolve/main/${filename}"
+
+mkdir -p "$(dirname "$out")"
+
+echo "  ◎ pulling  $repo : $filename"
+echo "       into  $out"
+echo
+
+curl -L -C - \
+     --retry 50 --retry-delay 5 --retry-all-errors \
+     -# \
+     -o "$out" \
+     "$url"
+
+echo
+echo "  ◎ done.  $(du -h "$out" | cut -f1)  →  $out"
